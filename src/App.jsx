@@ -14,7 +14,10 @@ import {
   formatRelative,
   friendlyError,
   ethBalance,
+  noteKindForWrite,
+  withdrawOutcome,
 } from "./lib/genlayer.js";
+import { revealGate, assessGate } from "./lib/phases.js";
 import { discoverInjectedWallets, connectInjected } from "./lib/wallet.js";
 import {
   readConfig,
@@ -41,6 +44,20 @@ import {
 
 const FILTERS = ["ALL", "OPEN", "PAID", "EXPIRED", "CANCELLED"];
 const nowSeconds = () => Math.floor(Date.now() / 1000);
+
+// A write is only "done" when the finalized receipt exists. A null receipt
+// means receipt polling timed out and consensus has not confirmed the
+// transaction yet: keep a pending note with the explorer link and NEVER
+// show the ok/completion text. Every write handler below funnels through
+// this one rule (see noteKindForWrite in lib/genlayer.js).
+function writeNote(okText, receipt, hash) {
+  if (noteKindForWrite(receipt) === "ok") return { kind: "ok", text: okText, hash };
+  return {
+    kind: "pending",
+    text: "Sent — consensus has not confirmed this yet. Check the explorer; the board will catch up on refresh.",
+    hash,
+  };
+}
 
 function Stamp({ state }) {
   return <span className={`stamp ${state}`}>{state.replace("_", " ")}</span>;
@@ -135,7 +152,7 @@ function WalletChooser({ open, onClose, onConnected }) {
         <h3>Connect a wallet</h3>
         <p>
           ProofBounty writes go through your browser wallet on the GenLayer
-          Bradbury testnet (chain 4221). Pick a wallet to connect — you will
+          GenLayer Studio (chain 61999). Pick a wallet to connect — you will
           approve the connection there.
         </p>
         {wallets === null && <p>Looking for wallets…</p>}
@@ -188,12 +205,12 @@ function PostForm({ account, config, onPosted }) {
         throw new Error(`The deadline must be at least ${formatDuration(minLeadSecs)} from now.`);
       }
       setBusy(true);
-      const { hash } = await postBounty(
+      const { hash, receipt } = await postBounty(
         account,
         { title: title.trim(), criteria: criteria.trim(), deadlineTs, rewardWei },
         { onHash: (h) => setNote({ kind: "pending", text: "Bounty sent — waiting for consensus to finalize…", hash: h }) }
       );
-      setNote({ kind: "ok", text: "Your bounty is pinned to the board.", hash });
+      setNote(writeNote("Your bounty is pinned to the board.", receipt, hash));
       setTitle(""); setCriteria(""); setDeadlineLocal(""); setRewardGen("");
       onPosted();
     } catch (err) {
@@ -348,7 +365,7 @@ function HunterPanel({ bounty, account, submissions, config, onChanged }) {
         <h4>Your bounty</h4>
         <p>
           You posted this notice, so you cannot hunt it, judge it, or pick a
-          winner. The jury pays the first valid proof; if none arrives, the
+          winner. The jury pays the earliest commit whose proof is valid; if none arrives, the
           reward returns to your board balance automatically.
         </p>
       </div>
@@ -371,11 +388,11 @@ function HunterPanel({ bounty, account, submissions, config, onChanged }) {
       // page closes, and without url + nonce it could never be revealed.
       saveCommit(account, record);
       setBusy("commit");
-      const { hash } = await commitProof(account, bounty.id, commitHash, BigInt(config.commit_bond), {
+      const { hash, receipt } = await commitProof(account, bounty.id, commitHash, BigInt(config.commit_bond), {
         onHash: (h) => setNote({ kind: "pending", text: "Commit sent — waiting for consensus…", hash: h }),
       });
       setLastCommit(record);
-      setNote({ kind: "ok", text: "Commit is on-chain and your URL is still secret. Come back and reveal it before the reveal deadline.", hash });
+      setNote(writeNote("Commit is on-chain and your URL is still secret. Come back and reveal it after the commit deadline.", receipt, hash));
       onChanged();
     } catch (err) {
       setNote({ kind: "err", text: friendlyError(err) });
@@ -391,10 +408,26 @@ function HunterPanel({ bounty, account, submissions, config, onChanged }) {
     try {
       if (!revealUrl || !revealNonce) throw new Error("The saved proof URL and nonce are missing.");
       setBusy("reveal");
-      const { hash } = await revealProof(account, bounty.id, revealUrl, revealNonce, {
+      const { hash, receipt } = await revealProof(account, bounty.id, revealUrl, revealNonce, {
         onHash: (h) => setNote({ kind: "pending", text: "Reveal sent — the contract is fetching your proof page…", hash: h }),
       });
-      setNote({ kind: "ok", text: "Revealed. Your bond is back in your board balance; the submission can now be assessed.", hash });
+      // A reveal can return SHADOWED (an earlier reveal already holds
+      // this proof) - then "can now be assessed" would be a lie: a
+      // SHADOWED submission can never win. Read the fresh state and say
+      // which one it is.
+      let revealText = "Revealed. Your bond is back in your board balance; the submission can now be assessed.";
+      if (noteKindForWrite(receipt) === "ok") {
+        try {
+          const fresh = await readSubmissions(bounty.id);
+          const mine = (fresh || []).find((x) => account && x.hunter.toLowerCase() === account.toLowerCase());
+          if (mine && mine.state === "SHADOWED") {
+            revealText = "Revealed, but SHADOWED — an earlier reveal already holds this proof, so this submission can never win. Your bond is back in your board balance.";
+          }
+        } catch {
+          // Keep the default text; the board refresh below shows the state.
+        }
+      }
+      setNote(writeNote(revealText, receipt, hash));
       onChanged();
     } catch (err) {
       setNote({ kind: "err", text: friendlyError(err) });
@@ -467,8 +500,7 @@ function HunterPanel({ bounty, account, submissions, config, onChanged }) {
   // Committed on-chain: reveal panel (needs the locally stored secrets).
   if (mySub && mySub.state === "COMMITTED") {
     if (!stored) {
-      const revealOpen = bounty.state === "OPEN" || bounty.state === "PAID";
-      const withinWindow = now <= Number(bounty.reveal_end);
+      const gate = revealGate(bounty, now);
       return (
         <div className="panel">
           <h4>Recover your reveal (submission #{mySub.sid})</h4>
@@ -502,11 +534,15 @@ function HunterPanel({ bounty, account, submissions, config, onChanged }) {
             <button type="button" className="btn ghost" disabled={!!busy} onClick={verifyRecovery}>
               Verify against on-chain hash
             </button>
-            {revealOpen && withinWindow ? (
+            {gate.open ? (
               <button type="button" className="btn" disabled={!!busy || !recVerified}
                 onClick={() => doReveal(recUrl.trim(), recNonce.trim())}>
                 {busy === "reveal" ? "Revealing…" : "Reveal proof"}
               </button>
+            ) : gate.code === "BEFORE_DEADLINE" ? (
+              <span style={{ fontSize: 13, color: "var(--ink-soft)" }}>
+                Reveals open after the commit deadline ({formatTs(bounty.deadline)}) — commits are still open.
+              </span>
             ) : (
               <span style={{ fontSize: 13, color: "var(--ink-soft)" }}>
                 The reveal window for this bounty has closed, so a recovered secret can no longer be revealed.
@@ -517,8 +553,7 @@ function HunterPanel({ bounty, account, submissions, config, onChanged }) {
         </div>
       );
     }
-    const revealOpen = bounty.state === "OPEN" || bounty.state === "PAID";
-    const withinWindow = now <= Number(bounty.reveal_end);
+    const gate = revealGate(bounty, now);
     return (
       <div className="panel">
         <h4>Reveal your proof (submission #{mySub.sid})</h4>
@@ -546,15 +581,18 @@ function HunterPanel({ bounty, account, submissions, config, onChanged }) {
             </button>
           </div>
         </div>
-        {revealOpen && withinWindow ? (
+        {gate.open ? (
           <div className="row-actions">
             <button className="btn" disabled={!!busy} onClick={() => doReveal()}>
               {busy === "reveal" ? "Revealing…" : "Reveal proof"}
             </button>
             <span style={{ fontSize: 13, color: "var(--ink-soft)" }}>
               Reveal by {formatTs(bounty.reveal_end)} ({formatRelative(bounty.reveal_end)}).
+              If the page can't be fetched, you can retry until the window ends.
             </span>
           </div>
+        ) : gate.code === "BEFORE_DEADLINE" ? (
+          <p>Reveals open after the commit deadline ({formatTs(bounty.deadline)}) — commits are still open.</p>
         ) : (
           <p>The reveal window for this bounty has closed.</p>
         )}
@@ -664,12 +702,15 @@ function HunterPanel({ bounty, account, submissions, config, onChanged }) {
   );
 }
 
-function SubmissionRow({ bounty, sub, account, now, onChanged }) {
+function SubmissionRow({ bounty, sub, subs, account, now, onChanged }) {
   const [busy, setBusy] = useState("");
   const [note, setNote] = useState(null);
 
-  const canAssess =
-    account && bounty.state === "OPEN" && sub.state === "REVEALED" && now <= Number(bounty.assess_deadline);
+  // The Assess button follows the contract's phase gates exactly: only a
+  // REVEALED submission, only after the reveal window closes, and never
+  // while an earlier commit is still unresolved (see lib/phases.js).
+  const gate = assessGate(bounty, sub, subs, now);
+  const canAssess = account && gate.open;
   const canMarkLapsed =
     account && sub.state === "COMMITTED" && now > Number(bounty.reveal_end);
 
@@ -677,10 +718,41 @@ function SubmissionRow({ bounty, sub, account, now, onChanged }) {
     setNote(null);
     setBusy(kind);
     try {
-      const { hash } = await fn(account, bounty.id, sub.sid, {
+      const { hash, receipt } = await fn(account, bounty.id, sub.sid, {
         onHash: (h) => setNote({ kind: "pending", text: "Sent — waiting for consensus…", hash: h }),
       });
-      setNote({ kind: "ok", text: "Done — the board has been refreshed from chain.", hash });
+      // An assessment's outcome is a verdict, not a generic success: a
+      // SHADOWED / INVALID / STALE result must never show as a green
+      // "Done" banner. Read the fresh submission state and name it.
+      if (kind === "assess" && noteKindForWrite(receipt) === "ok") {
+        try {
+          const fresh = await readSubmissions(bounty.id);
+          const s = (fresh || []).find((x) => String(x.sid) === String(sub.sid));
+          if (s && s.state === "VALID") {
+            setNote({ kind: "ok", text: "Jury verdict: VALID — this proof won the bounty; the reward is in the hunter's board balance.", hash });
+            onChanged();
+            return;
+          }
+          if (s && s.state === "SHADOWED") {
+            setNote({ kind: "err", text: "Assessment complete: SHADOWED — an earlier reveal holds this proof, so this submission can never win.", hash });
+            onChanged();
+            return;
+          }
+          if (s && s.state === "INVALID") {
+            setNote({ kind: "err", text: "Assessment complete: the jury judged this proof INVALID — see the reason on the submission.", hash });
+            onChanged();
+            return;
+          }
+          if (s && s.state === "STALE") {
+            setNote({ kind: "err", text: "Assessment complete: STALE — the proof content changed after reveal, so there is no verdict.", hash });
+            onChanged();
+            return;
+          }
+        } catch {
+          // Fall through to the generic note; the board refresh shows the state.
+        }
+      }
+      setNote(writeNote("Done — the board has been refreshed from chain.", receipt, hash));
       onChanged();
     } catch (err) {
       setNote({ kind: "err", text: friendlyError(err) });
@@ -719,6 +791,18 @@ function SubmissionRow({ bounty, sub, account, now, onChanged }) {
           only a submission standing REVEALED can go to the jury.
         </div>
       )}
+      {sub.state === "REVEALED" && gate.code === "REVEALS_OPEN" && (
+        <div className="reason">
+          Assessment opens after the reveal window closes ({formatTs(bounty.reveal_end)}) — no proof can be judged while reveals are still open.
+        </div>
+      )}
+      {sub.state === "REVEALED" && gate.code === "EARLIER_UNRESOLVED" && (
+        <div className="reason">
+          {gate.blockerState === "REVEALED"
+            ? `Assessment waits on earlier submission #${gate.blockerSid} — assess it first; the earliest commit is judged first.`
+            : `Assessment is waiting on an earlier commit (#${gate.blockerSid}) that has not revealed yet — mark it lapsed to unblock assessment.`}
+        </div>
+      )}
       {sub.reason_text && <div className="reason">{sub.reason_text}</div>}
       {(canAssess || canMarkLapsed) && (
         <div className="row-actions">
@@ -732,6 +816,11 @@ function SubmissionRow({ bounty, sub, account, now, onChanged }) {
               {busy === "lapse" ? "Marking…" : "Mark lapsed (bond to poster)"}
             </button>
           )}
+        </div>
+      )}
+      {canAssess && (
+        <div className="reason">
+          If the proof page can't be fetched, the submission stays assessable — retry until the assessment window ends.
         </div>
       )}
       <TxNote note={note} />
@@ -781,10 +870,10 @@ function DetailSheet({ bountyId, account, config, onClose, onChanged }) {
     setNote(null);
     setBusy(kind);
     try {
-      const { hash } = await fn(account, bounty.id, {
+      const { hash, receipt } = await fn(account, bounty.id, {
         onHash: (h) => setNote({ kind: "pending", text: "Sent — waiting for consensus…", hash: h }),
       });
-      setNote({ kind: "ok", text: okText, hash });
+      setNote(writeNote(okText, receipt, hash));
       changed();
     } catch (e) {
       setNote({ kind: "err", text: friendlyError(e) });
@@ -859,7 +948,7 @@ function DetailSheet({ bountyId, account, config, onClose, onChanged }) {
         </h4>
         {subs.length === 0 && <p style={{ color: "var(--ink-soft)", fontSize: 14 }}>No hunter has committed a proof yet.</p>}
         {subs.map((s) => (
-          <SubmissionRow key={s.sid} bounty={bounty} sub={s} account={account} now={now} onChanged={changed} />
+          <SubmissionRow key={s.sid} bounty={bounty} sub={s} subs={subs} account={account} now={now} onChanged={changed} />
         ))}
       </div>
     </div>
@@ -867,7 +956,7 @@ function DetailSheet({ bountyId, account, config, onClose, onChanged }) {
 }
 
 // A withdraw receipt whose GEN has not landed in the wallet yet is kept in
-// localStorage (per wallet): Bradbury settles the native transfer after the
+// localStorage (per wallet): the native transfer can settle after the
 // contract finalizes, so the board balance reading 0 must not make the
 // receipt vanish. It stays until the wallet's native balance actually rises
 // (the transfer landed) or the user dismisses it.
@@ -939,9 +1028,21 @@ function BalanceSlip({ account, balance, onChanged }) {
       const res = await withdrawFunds(account, {
         onHash: (h) => setNote({ kind: "pending", text: "Withdraw sent — waiting for consensus…", hash: h }),
       });
-      const amountWei = res.landed && res.deltaWei > 0n ? res.deltaWei : boardWei;
+      // Three outcomes, never conflated: not-executed (nothing left the
+      // contract - the board balance is unchanged, retry), delivered
+      // (GEN in the wallet), executed-but-unconfirmed (on-chain done,
+      // wallet not risen yet - settling lag, or the fee ate the payout).
+      const outcome = withdrawOutcome({ executed: res.executed, deltaWei: res.deltaWei });
+      if (outcome === "not-executed") {
+        setNote(res.receipt
+          ? { kind: "err", text: "Withdrawal did not execute on-chain — your board balance is unchanged. Check the explorer; you can retry the withdrawal.", hash: res.hash }
+          : { kind: "pending", text: "Withdraw sent — consensus has not confirmed it yet. Check the explorer; the board will catch up.", hash: res.hash });
+        onChanged();
+        return;
+      }
+      const amountWei = outcome === "delivered" ? res.deltaWei : boardWei;
       if (amountWei !== null && amountWei !== undefined) {
-        if (res.landed) {
+        if (outcome === "delivered") {
           // Already reflected in the wallet — a session receipt is enough.
           setReceipt({ amountGen: weiToGen(amountWei), hash: res.hash, pending: false });
         } else {
@@ -960,12 +1061,12 @@ function BalanceSlip({ account, balance, onChanged }) {
           setReceipt(r);
         }
       }
-      if (res.landed) {
-        setNote({ kind: "ok", text: `Withdrawn — ${weiToGen(res.deltaWei)} GEN arrived in your wallet.`, hash: res.hash });
+      if (outcome === "delivered") {
+        setNote({ kind: "ok", text: `Withdrawn — ${weiToGen(res.deltaWei)} GEN arrived in your wallet (net of the transaction fee).`, hash: res.hash });
       } else {
         setNote({
-          kind: "ok",
-          text: "Withdraw finalized on-chain and your board balance is now zero. Bradbury settles the GEN transfer with a delay — check your wallet balance shortly.",
+          kind: "pending",
+          text: "Withdraw executed on-chain and your board balance is now zero. The GEN has not shown in your wallet yet — either the transfer is still settling, or the transaction fee used up the payout. This receipt stays until the GEN shows in your wallet balance.",
           hash: res.hash,
         });
       }
@@ -1004,10 +1105,10 @@ function BalanceSlip({ account, balance, onChanged }) {
             <a className="mono" href={explorerTxUrl(receipt.hash)} target="_blank" rel="noreferrer">
               {receipt.hash}
             </a>{" "}
-            — Bradbury settles the native transfer with a delay, so the GEN
+            — the native transfer can settle with a delay, so the GEN
             can reach your wallet a little after the transaction finalizes.
             {receipt.pending &&
-              " This receipt stays here until the GEN shows in your wallet balance — it does not disappear just because your board balance is now zero."}
+              " This receipt stays here until the GEN shows in your wallet balance — it does not disappear just because your board balance is now zero. If the payout was smaller than the transaction fee, the GEN never arrives — dismiss this receipt once you have checked your wallet."}
           </span>
           <button
             className="btn ghost small"
@@ -1124,7 +1225,7 @@ export default function App() {
             </a>
           </span>
           <span className="dot">•</span>
-          <span>GenLayer Bradbury · chain 4221</span>
+          <span>GenLayer Studio · chain 61999</span>
           <span className="dot">•</span>
           <a href={DOCS_URL} target="_blank" rel="noreferrer">GenLayer docs</a>
         </div>
@@ -1194,7 +1295,7 @@ export default function App() {
       )}
 
       <p className="footer-note">
-        ProofBounty runs on the GenLayer Bradbury testnet. Rewards, bonds and
+        ProofBounty runs on GenLayer Studio (Studionet). Rewards, bonds and
         verdicts are enforced by the intelligent contract —{" "}
         <a className="mono" href={explorerAddressUrl(CONTRACT_ADDRESS)} target="_blank" rel="noreferrer">
           {CONTRACT_ADDRESS}

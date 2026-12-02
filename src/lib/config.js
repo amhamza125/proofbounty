@@ -1,15 +1,15 @@
-// ProofBounty — Bradbury configuration.
-// Contract: ProofBounty on GenLayer Bradbury (chain 4221), production.
+// ProofBounty — Studionet configuration.
+// Contract: ProofBounty on GenLayer Studio (chain 61999), production.
 
 export const CONTRACT_ADDRESS =
   import.meta.env.VITE_CONTRACT_ADDRESS ||
-  "0xa6C34451EF9f78CC9CC00809cc2385729A62B769";
+  "0x2ACF0a3dF28F4A74B516F5bb1B69bFc9Df81DC38";
 
-export const CHAIN_ID = 4221;
-export const CHAIN_ID_HEX = "0x107d"; // 4221
-export const CHAIN_NAME = "GenLayer Bradbury Testnet";
-export const NODE_RPC_URL = "https://rpc-bradbury.genlayer.com"; // gen_call lives here
-export const EXPLORER_URL = "https://explorer-bradbury.genlayer.com";
+export const CHAIN_ID = 61999;
+export const CHAIN_ID_HEX = "0xf22f"; // 61999
+export const CHAIN_NAME = "GenLayer Studio";
+export const NODE_RPC_URL = "https://studio.genlayer.com/api"; // gen_call lives here
+export const EXPLORER_URL = "https://explorer-studio.genlayer.com";
 export const DOCS_URL = "https://docs.genlayer.com";
 
 export const explorerAddressUrl = (addr) => `${EXPLORER_URL}/address/${addr}`;

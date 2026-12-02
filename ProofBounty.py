@@ -1,5 +1,5 @@
-# v0.3.0
-# { "Depends": "py-genlayer:babwp9t37jw9g4j2bccgn14g6x7x9s1f7dsmh7emvz735pz4zxa0" }
+# v0.4.1
+# { "Depends": "py-genlayer:kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0" }
 import genlayer as gl
 from genlayer.storage import TreeMap
 from genlayer.types import Address, u256, bigint
@@ -12,23 +12,81 @@ jl = json.loads
 # ProofBounty v1 (SPEC v2, frozen 2026-11-23; Gemini + Grok reviews
 # reconciled): an open bounty board that pays for proof, not promises. A
 # poster locks a GEN reward with written acceptance criteria and a
-# deadline; hunters race to prove the work and the first submission a
-# GenLayer jury judges VALID takes the whole reward. If nobody proves it
-# in time the poster is refunded in full. The poster cannot judge, cannot
-# pick a winner, and cannot refuse to pay for work that meets their own
-# criteria.
+# deadline; hunters race to prove the work and the earliest commit whose
+# proof a GenLayer jury judges VALID takes the whole reward. If nobody
+# proves it in time the poster is refunded in full. The poster cannot
+# judge, cannot pick a winner, and cannot refuse to pay for work that
+# meets their own criteria.
 #
 # Submissions are commit-reveal, so a proof URL in a public transaction
 # cannot be copied for the win: commit_hash = SHA-256 of the UTF-8 bytes
 # of (proof_url + hunter + nonce) as a hex string, where hunter is the
 # committer's lowercase 0x address and nonce is the hunter's own secret
-# string. The URL stays secret until reveal; priority for a given URL
-# belongs to the earliest commit. Each commit carries a small bond:
-# credited back to the hunter on a successful reveal (including a
-# SHADOWED reveal - the reveal itself was honest), paid to the poster
-# when the commit lapses unrevealed. All payouts are pull-pattern:
-# credits land in an on-chain balance and withdraw() deducts first (CEI)
-# before emitting the transfer.
+# string. The URL stays secret until reveal; the earliest commit is
+# assessed first, priority belongs to it, and a duplicate - the same
+# proof URL (canonicalized) or the same proof content (identical
+# content hash) as an earlier reveal - is marked SHADOWED and can never
+# win. Each commit carries a small bond: credited back to the hunter on
+# a successful reveal (including a SHADOWED reveal - the reveal itself
+# was honest), paid to the poster when the commit lapses unrevealed. All
+# payouts are pull-pattern: credits land in an on-chain balance and
+# withdraw() deducts first (CEI) before emitting the transfer.
+#
+# Phases are contract rules, not descriptions (v0.4.0): commits close at
+# the deadline, reveals open only after it (COMMITS_OPEN), and assessment
+# opens only after the reveal window closes (REVEALS_OPEN). The promised
+# order is commit -> reveal -> assess; no step can run early.
+#
+# Duplicate eligibility is decided at ASSESS time, by earliest commit,
+# not by first reveal (v0.4.0), and assessment is strictly first-in,
+# first-out (v0.4.1): assess() refuses while any earlier submission is
+# still COMMITTED or REVEALED (EARLIER_COMMIT_UNRESOLVED) - a lower
+# submission must first reveal and be assessed, or be marked lapsed, so
+# a later commit can never be judged - or win - ahead of an earlier one,
+# even with a completely different URL. The one exception: a lower
+# submission already standing REVEALED with the same proof (identical
+# canonical URL or identical content hash) marks this submission
+# SHADOWED on the spot instead of blocking - it can never win, and the
+# jury is never called for it. The reveal-time SHADOWED check is the
+# same predicate applied at reveal; the assess-time check is the binding
+# one.
+#
+# Honest limits, stated plainly: commit-reveal hides a URL only until
+# reveal - after that the page is public and its content can be copied
+# freely. A reworded copy of the same work at a different URL is not
+# detectable by the contract at all; only the jury judging the content
+# can catch it, and only if the criteria make originality checkable.
+# An earlier commit that never reveals and is never marked lapsed has an
+# unknowable URL - the EARLIER_COMMIT_UNRESOLVED guard is what closes
+# this: assessment waits until every earlier commit is resolved. The
+# guard has a known griefing cost: with max_subs commits outstanding, a
+# blocked later hunter (or anyone - mark_lapsed and assess are
+# permissionless) must resolve each earlier submission first; a poster
+# using alt-wallets can force that churn at the price of gas only,
+# because lapsed bonds return to the poster. A submission marked
+# SHADOWED stays SHADOWED even if the earlier reveal it duplicates
+# later turns out STALE (content changed after reveal) - the bond was
+# already returned at reveal, so nothing is lost but the chance to win.
+#
+# v0.4.0 changes (steward response, PAPITO action-needed Nov 27 2026):
+# reveal() gains the COMMITS_OPEN gate; assess() gains the REVEALS_OPEN
+# gate plus the assess-time duplicate resolution above; the reveal-time
+# SHADOWED hint is unchanged. A reveal after the bounty is PAID is still
+# accepted by the code inside the reveal window, but it cannot occur:
+# assessment - the only path to PAID - requires the reveal window to have
+# closed, so a hunter who has not revealed by then forfeits the bond:
+# mark_lapsed pays it to the poster (as in v1).
+#
+# v0.4.1 changes (Gemini review of the v2 diff, Nov 28 2026 — HOLD, fixed
+# here before filing): assess() is now strict FIFO over every earlier
+# submission (COMMITTED or REVEALED) via EARLIER_COMMIT_UNRESOLVED, so
+# "earliest commit wins" holds for distinct URLs too, not only for
+# identical-URL duplicates; duplicate detection compares the canonical
+# URL (lowercased scheme/host, trailing slash stripped) AND the content
+# hash reveal() already binds, so URL aliasing (?x=1, trailing slash,
+# uppercase host) and verbatim mirroring to a new URL are both caught.
+# No runner change (GenVM v0.4, still unproven by a deploy — the twin
+# deploy is its proof). No state-shape change: no new storage fields.
 #
 # Deploy parameters (constructor args):
 #   production: ProofBounty(10000000000000000, 1000000000000000, 86400,
@@ -133,6 +191,39 @@ def _url_ok(u) -> bool:
   if host.endswith(".local") or host.endswith(".internal"): return False
   if all(_numish(p) for p in host.split(".")): return False
   return True
+
+
+def _canon_url(u):
+  # Canonical form for duplicate comparison: lowercase scheme + host,
+  # one trailing "/" stripped from a non-root path. The query is kept
+  # (it can change the content); fragments are already rejected by
+  # _url_ok. This is a comparison aid only - the stored proof_url keeps
+  # the exact string the hunter revealed.
+  s = str(u)
+  if "://" not in s: return s
+  scheme, rest = s.split("://", 1)
+  auth = rest.split("/")[0]
+  tail = rest[len(auth):]
+  if ":" in auth:
+    h, _, port = auth.rpartition(":")
+    auth = h.lower() + ":" + port
+  else:
+    auth = auth.lower()
+  if len(tail) > 1 and tail.endswith("/"):
+    tail = tail[:-1]
+  return scheme.lower() + "://" + auth + tail
+
+
+def _same_proof(o, url, body_hash):
+  # True when an earlier REVEALED submission holds the same proof: the
+  # same canonical URL, or the same content hash. Either alone is
+  # enough - the URL catches a page whose content drifted after reveal,
+  # the hash catches the same content under an aliased or mirrored URL.
+  if o.get("proof_url") and _canon_url(o["proof_url"]) == _canon_url(url):
+    return True
+  if o.get("body_hash") and body_hash and o["body_hash"] == body_hash:
+    return True
+  return False
 
 
 def _fetch(url: str):
@@ -361,6 +452,7 @@ class ProofBounty(gl.contract.Contract):
     if hs["live"] == "0": raise _UE("SUBMISSION_NOT_FOUND")
     sk, s = self._load_s(bk, hs["live"])
     if s["state"] != "COMMITTED": raise _UE("BAD_STATE")
+    if self._now() < int(b["deadline"]): raise _UE("COMMITS_OPEN")
     if self._now() > self._reveal_end(b): raise _UE("REVEAL_WINDOW_CLOSED")
     if not _url_ok(proof_url): raise _UE("BAD_URL")
     expect = _sha((str(proof_url) + hunter + str(nonce)).encode("utf-8"))
@@ -373,13 +465,14 @@ class ProofBounty(gl.contract.Contract):
     agreed = str(gl.eq_principle.strict_eq(fn))
     if agreed == "FETCH_FAILED": raise _UE("FETCH_FAILED")
     # SHADOWED: an earlier commit (lower sid) already stands REVEALED with
-    # the identical URL - only that earliest reveal may be assessed for it.
+    # the same proof - identical canonical URL or identical content hash.
+    # Only that earliest reveal may be assessed for it.
     shadowed = False
     for i in range(1, int(s["sid"])):
       osk = self._skey(bk, i)
       if osk in self.subs:
         o = jl(self.subs[osk])
-        if o["state"] == "REVEALED" and o["proof_url"] == url:
+        if o["state"] == "REVEALED" and _same_proof(o, url, agreed):
           shadowed = True
           break
     s["proof_url"] = url
@@ -402,9 +495,43 @@ class ProofBounty(gl.contract.Contract):
     sk, s = self._load_s(bk, submission_id)
     if b["state"] != "OPEN": raise _UE("BAD_STATE")
     if s["state"] != "REVEALED": raise _UE("BAD_STATE")
+    if self._now() <= self._reveal_end(b): raise _UE("REVEALS_OPEN")
     if self._now() > self._assess_deadline(b): raise _UE("ASSESS_WINDOW_CLOSED")
     url = s["proof_url"]
     stored = s["body_hash"]
+    # Duplicate eligibility is decided here, at assess time, by earliest
+    # commit - strict FIFO, not by who revealed first. A lower-sid
+    # submission still COMMITTED may hold this same proof, and its URL is
+    # unknowable until it reveals or lapses, so assessment waits for it.
+    # A lower-sid submission already standing REVEALED also blocks
+    # assessment until it is judged first: with a different URL it must
+    # be assessed before this one can be (otherwise a later commit could
+    # win by being assessed first), and with the same proof - identical
+    # canonical URL or identical content hash - this submission is
+    # marked SHADOWED and can never win instead. The marking is
+    # returned, not raised - a UserError would revert it - mirroring the
+    # reveal-time SHADOWED handling; the jury is never called for it.
+    for i in range(1, int(s["sid"])):
+      osk = self._skey(bk, i)
+      if osk in self.subs:
+        o = jl(self.subs[osk])
+        if o["state"] == "COMMITTED":
+          raise _UE("EARLIER_COMMIT_UNRESOLVED")
+        if o["state"] == "REVEALED":
+          if _same_proof(o, url, stored):
+            hk, hs = self._hs(bk, s["hunter"])
+            hs["live"] = "0"
+            s["state"] = "SHADOWED"
+            self.subs[sk] = jd(s)
+            self.hstate[hk] = jd(hs)
+            return f"SHADOWED: bounty #{bk} submission #{s['sid']} duplicates an earlier reveal; it can never win."
+          raise _UE("EARLIER_COMMIT_UNRESOLVED")
+    # Note: the SHADOWED marking above moves no bond. The bond was
+    # already credited back to the hunter at reveal time (reveal returns
+    # it on every successful reveal, SHADOWED included), so by assess
+    # time no bond is held for this submission - there is nothing to
+    # credit and nothing that could leak. pb28 asserts the wei
+    # conservation explicitly.
     def fn():
       body = _fetch(url)
       if body is None: return "FETCH_FAILED"

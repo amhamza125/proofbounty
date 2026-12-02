@@ -51,7 +51,7 @@ export function discoverInjectedWallets(timeoutMs = 700) {
   });
 }
 
-/** Connect an injected provider: accounts first, then Bradbury switch. */
+/** Connect an injected provider: accounts first, then Studionet switch. */
 export async function connectInjected(provider) {
   setWalletProvider(provider);
   return connectWallet(provider);

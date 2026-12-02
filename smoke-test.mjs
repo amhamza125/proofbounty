@@ -1,11 +1,11 @@
-// Live READ smoke test for the ProofBounty dApp against Bradbury production.
+// Live READ smoke test for the ProofBounty dApp against Studionet production.
 // Uses the same SDK (genlayer-js) and the same node RPC endpoint as the
 // dApp's read path, and takes the contract address from the dApp's own
 // src/lib/config.js so what is tested is what the app is configured with.
 // No wallet, no writes. Run: npm run smoke
 import { readFileSync } from "node:fs";
 import { createClient } from "genlayer-js";
-import { testnetBradbury } from "genlayer-js/chains";
+import { studionet } from "genlayer-js/chains";
 
 const configSrc = readFileSync(new URL("./src/lib/config.js", import.meta.url), "utf8");
 const addrMatch = configSrc.match(/"0x[0-9a-fA-F]{40}"/);
@@ -14,8 +14,8 @@ const ADDR = addrMatch[0].slice(1, -1);
 console.log(`contract (from src/lib/config.js): ${ADDR}`);
 
 const client = createClient({
-  chain: testnetBradbury,
-  endpoint: "https://rpc-bradbury.genlayer.com",
+  chain: studionet,
+  endpoint: "https://studio.genlayer.com/api",
 });
 
 function parse(raw) {
@@ -50,6 +50,7 @@ check("OPEN list is non-empty (bounty 1 is live)", Array.isArray(open) && open.l
 const b1 = Array.isArray(open) ? open[0] : null;
 check("first OPEN bounty has state OPEN", b1?.state === "OPEN", b1?.state);
 check("first OPEN bounty reward is 0.01 GEN (10000000000000000 wei)", b1?.reward === "10000000000000000", b1?.reward);
+check("first OPEN bounty has at least one commit", Number(b1?.nsubs) >= 1, `nsubs=${b1?.nsubs}`);
 if (b1) {
   console.log(`\nbounty 1: title=${JSON.stringify(b1.title)} poster=${b1.poster} deadline=${b1.deadline} reveal_end=${b1.reveal_end} assess_deadline=${b1.assess_deadline} nsubs=${b1.nsubs}`);
 }

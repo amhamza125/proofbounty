@@ -1,7 +1,7 @@
-// GenLayer client for ProofBounty on Bradbury (genlayer-js 2.0.0).
+// GenLayer client for ProofBounty on Studionet (genlayer-js 2.0.0).
 // Plumbing mirrors the proven GrantFlow dApp: reads are walletless against
 // the node RPC (the only endpoint that serves gen_call); writes go through
-// the user's injected wallet after switching it to Bradbury.
+// the user's injected wallet after switching it to Studionet.
 //
 // FEE POLICY — ProofBounty has exactly ONE _pay-emitting method:
 // withdraw() (it emits the transfer to the caller). Only withdraw carries
@@ -13,7 +13,7 @@
 // verified by reading state afterwards, never by the receipt alone.
 
 import { createClient, encodeExternalMessageFeeParams, MessageType, CALL_KEY_UNNAMED } from "genlayer-js";
-import { testnetBradbury } from "genlayer-js/chains";
+import { studionet } from "genlayer-js/chains";
 import { TransactionStatus } from "genlayer-js/types";
 import { createPublicClient, http, parseAbi } from "viem";
 import {
@@ -23,8 +23,11 @@ import {
   EXPLORER_URL,
   CONTRACT_ADDRESS,
 } from "./config.js";
+import { ethBalanceAt, balanceDeltaAt, landedFromDelta, noteKindForWrite, withdrawOutcome } from "./writeProof.js";
 
-// --- fee policy (same measured Bradbury constants as GrantFlow) ----------
+export { landedFromDelta, noteKindForWrite, withdrawOutcome };
+
+// --- fee policy (same measured constants as GrantFlow) -------------------
 const FEE_DISTRIBUTION = {
   leaderTimeunitsAllocation: 100n,
   validatorTimeunitsAllocation: 200n,
@@ -58,15 +61,18 @@ export function baseFees() {
 
 /** Live roundFees from the FeeManager; falls back to the measured constant. */
 async function liveRoundFees(totalMessageFees) {
+  // The Studionet preset carries no feeManager contract (null), so live
+  // round fees are unavailable — use the base fee value.
+  if (!studionet.feeManagerContract) return BASE_FEE_VALUE;
   try {
-    const pc = createPublicClient({ chain: testnetBradbury, transport: http(NODE_RPC_URL) });
+    const pc = createPublicClient({ chain: studionet, transport: http(NODE_RPC_URL) });
     const distribution = {
       ...FEE_DISTRIBUTION,
       rotations: [...FEE_DISTRIBUTION.rotations],
       totalMessageFees,
     };
     const roundFees = await pc.readContract({
-      address: testnetBradbury.feeManagerContract.address,
+      address: studionet.feeManagerContract.address,
       abi: FEE_MANAGER_ABI,
       functionName: "calculateRoundFees",
       args: [distribution, 5n, 0n],
@@ -180,11 +186,11 @@ function requestWithTimeout(provider, method, params, stepLabel, timeoutMs = 120
 
 // --- clients --------------------------------------------------------------
 export function readClient() {
-  return createClient({ chain: testnetBradbury, endpoint: NODE_RPC_URL });
+  return createClient({ chain: studionet, endpoint: NODE_RPC_URL });
 }
 
 export function writeClient(account) {
-  return createClient({ chain: testnetBradbury, account, provider: walletProvider() });
+  return createClient({ chain: studionet, account, provider: walletProvider() });
 }
 
 // --- reads ----------------------------------------------------------------
@@ -221,14 +227,7 @@ export async function readJsonView(functionName, args = []) {
 }
 
 export async function ethBalance(address) {
-  const r = await fetch(NODE_RPC_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_getBalance", params: [address, "latest"] }),
-  });
-  const j = await r.json();
-  if (typeof j.result !== "string") throw new Error("eth_getBalance failed");
-  return BigInt(j.result);
+  return ethBalanceAt(NODE_RPC_URL, address);
 }
 
 // --- writes ---------------------------------------------------------------
@@ -279,14 +278,8 @@ export async function sendWrite(account, functionName, args = [], value = 0n, fe
   return { hash, receipt };
 }
 
-/**
- * A FINISHED_WITH_RETURN receipt does NOT prove a payout landed.
- * Only the recipient's balance delta does.
- */
 export async function balanceDelta(address, beforeWei) {
-  const after = await ethBalance(address);
-  const delta = after - beforeWei;
-  return { before: beforeWei, after, deltaWei: delta, landed: delta !== 0n };
+  return balanceDeltaAt(NODE_RPC_URL, address, beforeWei);
 }
 
 // --- formatting helpers ---------------------------------------------------

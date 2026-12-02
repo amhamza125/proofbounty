@@ -1,5 +1,5 @@
 // ProofBounty contract wrappers — method names and argument shapes match
-// ProofBounty.py EXACTLY (production 0xa6C34451…B769 on Bradbury):
+// ProofBounty.py EXACTLY (production 0x2ACF0a3d…DC38 on Studionet):
 //
 //   post_bounty(title: str, criteria: str, deadline_ts: bigint)  payable
 //   commit(bounty_id: bigint, commit_hash: str)                  payable (bond)
@@ -24,6 +24,7 @@ import {
   payoutFees,
   ethBalance,
   balanceDelta,
+  noteKindForWrite,
 } from "./genlayer.js";
 
 // --- reads ------------------------------------------------------------------
@@ -104,12 +105,35 @@ export function cancelBounty(account, bountyId, opts) {
 /**
  * withdraw() is the only _pay-emitting call: it carries payoutFees(account)
  * and the result is proven by the caller's native balance delta, not by
- * the receipt. Resolves with { hash, receipt, before, after, deltaWei, landed }.
+ * the receipt. Resolves with { hash, receipt, before, after, deltaWei,
+ * landed, executed, boardAfter }.
+ *
+ * `executed` is the strict execution proof the UI gates its wording on:
+ * the receipt must pass the noteKindForWrite allowlist (FINALIZED +
+ * FINISHED_WITH_RETURN) AND a fresh contract get_balance read must be
+ * exactly 0. A NOT_VOTED or error receipt, or a board balance that is
+ * still non-zero, means the withdrawal did not execute - the funds are
+ * still in the contract and the user can retry. The balance read is
+ * done strictly here (not via readBalance, which defaults failures to
+ * 0n): an unreadable balance leaves executed false rather than proving
+ * an execution that never happened.
  */
 export async function withdrawFunds(account, opts) {
   const before = await ethBalance(account);
   const fees = await payoutFees(account);
   const { hash, receipt } = await sendWrite(account, "withdraw", [], 0n, fees, opts);
   const delta = await balanceDelta(account, before);
-  return { hash, receipt, ...delta };
+  let boardAfter = null;
+  if (noteKindForWrite(receipt) === "ok") {
+    try {
+      const raw = await readView("get_balance", [account]);
+      const parsed = parseResult(raw);
+      const s = typeof parsed === "string" ? parsed : typeof parsed === "number" ? String(parsed) : null;
+      if (s !== null && /^\d+$/.test(s)) boardAfter = BigInt(s);
+    } catch {
+      boardAfter = null; // unreadable: execution stays unproven
+    }
+  }
+  const executed = noteKindForWrite(receipt) === "ok" && boardAfter === 0n;
+  return { hash, receipt, ...delta, executed, boardAfter };
 }
