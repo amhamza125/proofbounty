@@ -58,6 +58,16 @@ export async function readBounty(bountyId) {
   return readJsonView("get_bounty", [Number(bountyId)]);
 }
 
+export async function readFunders(bountyId) {
+  const v = await readJsonView("list_funders", [Number(bountyId)]);
+  return Array.isArray(v) ? v : [];
+}
+
+export async function readContribution(bountyId, address) {
+  const raw = await readView("get_contribution", [Number(bountyId), address]);
+  try { return BigInt(parseResult(raw) ?? "0"); } catch { return 0n; }
+}
+
 export async function readSubmissions(bountyId) {
   const v = await readJsonView("list_submissions", [Number(bountyId)]);
   return Array.isArray(v) ? v : [];
@@ -76,6 +86,14 @@ export async function readBalance(address) {
 // --- writes -----------------------------------------------------------------
 export function postBounty(account, { title, criteria, deadlineTs, rewardWei }, opts) {
   return sendWrite(account, "post_bounty", [title, criteria, Number(deadlineTs)], rewardWei, baseFees(), opts);
+}
+
+export function coFund(account, bountyId, amountWei, opts) {
+  return sendWrite(account, "co_fund", [Number(bountyId)], amountWei, baseFees(), opts);
+}
+
+export function withdrawContribution(account, bountyId, amountWei, opts) {
+  return sendWrite(account, "withdraw_contribution", [Number(bountyId), amountWei], 0n, baseFees(), opts);
 }
 
 export function commitProof(account, bountyId, commitHash, bondWei, opts) {

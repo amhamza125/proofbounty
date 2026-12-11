@@ -1,4 +1,4 @@
-# v0.4.1
+# v0.5.0
 # { "Depends": "py-genlayer:kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0" }
 import genlayer as gl
 from genlayer.storage import TreeMap
@@ -88,6 +88,29 @@ jl = json.loads
 # No runner change (GenVM v0.4, still unproven by a deploy — the twin
 # deploy is its proof). No state-shape change: no new storage fields.
 #
+# v0.5.0 MILESTONE - co-funded bounties (Builder Milestones, Dec 2026).
+# The original ProofBounty had exactly one funder: the poster. Now any
+# address may top up an OPEN bounty's reward pool with co_fund() while
+# now < deadline; the pool only ever grows after creation, so a hunter
+# who already committed can never see the prize shrink. Every
+# contribution is recorded per funder (funds TreeMap, key
+# "bounty_id:address"); the poster's opening reward is simply the first
+# contribution. The winner of a jury-VALID proof takes the FULL pool
+# (sum of all contributions). If the bounty expires with no VALID proof,
+# or the poster cancels before any commit, EVERY funder is credited
+# exactly their own contribution (pull-pattern via balances/withdraw).
+# Contribution withdrawal (withdraw_contribution) is the one shrinking
+# path and is locked hard: only while the bounty is OPEN, before the
+# deadline AND before the first commit (the lock point - once a hunter
+# has committed against the advertised pool, no funder may pull money
+# out), only up to the caller's own recorded contribution (the creator
+# cannot drain co-funders, nor anyone else's share), and never below
+# min_reward pool remaining. Co-fund floor is the commit bond (anti-dust)
+# and at most MAX_FUNDERS distinct funders per bounty bounds the refund
+# loop. Conservation: pool == sum(contributions) at all times while
+# OPEN; terminal branches credit exactly pool in total (winner, or the
+# per-funder refunds), exactly once (terminal state is the replay guard).
+#
 # Deploy parameters (constructor args):
 #   production: ProofBounty(10000000000000000, 1000000000000000, 86400,
 #                           604800, 3600, 25)
@@ -109,6 +132,7 @@ TWIN_ASSESS_WINDOW = 120
 TWIN_MIN_LEAD = 60
 TWIN_MAX_COMMITS = 25
 BODY_MAX = 200000
+MAX_FUNDERS = 50
 PROMPT_TEXT_LEN = 6000
 MAX_URL_LEN = 512
 _REJECT_CODES = ["CRITERIA_NOT_MET", "PROOF_UNRELATED"]
@@ -304,6 +328,7 @@ class ProofBounty(gl.contract.Contract):
   subs: TreeMap[str, str]
   hstate: TreeMap[str, str]
   balances: TreeMap[str, str]
+  funds: TreeMap[str, str]
   def __init__(self, min_reward: bigint, commit_bond: bigint, reveal_window_secs: bigint,
                assess_window_secs: bigint, min_lead_secs: bigint, max_commits: bigint):
     try:
@@ -359,6 +384,20 @@ class ProofBounty(gl.contract.Contract):
     if amount > 0:
       self.balances[addr] = str(self._bal(addr) + amount)
       self.credw += amount
+  def _contrib(self, bk, addr):
+    k = bk + ":" + addr
+    return int(self.funds[k]) if k in self.funds else 0
+  def _refund_all(self, bk, b):
+    # Credit every funder exactly their recorded contribution. Caller has
+    # already moved the bounty to a terminal state (the replay guard), so
+    # this runs exactly once; contribution records stay for audit.
+    total = 0
+    for addr in b["funders"]:
+      amt = self._contrib(bk, addr)
+      if amt > 0:
+        self._credit(addr, amt)
+        total += amt
+    return total
   def _pay(self, recipient, amount):
     if amount > 0:
       _Recipient(Address(recipient)).emit_transfer(value=u256(amount))
@@ -366,8 +405,11 @@ class ProofBounty(gl.contract.Contract):
     return int(b["deadline"]) + int(self.reveal_win)
   def _assess_deadline(self, b):
     return int(b["deadline"]) + int(self.reveal_win) + int(self.assess_win)
-  def _bview(self, b):
+  def _bview(self, bk, b):
     out = dict(b)
+    out["pool"] = b["reward"]
+    out["nfunders"] = str(len([a for a in b["funders"] if self._contrib(bk, a) > 0]))
+    out["funding_locked"] = "1" if int(b["nsubs"]) > 0 else "0"
     out["reveal_end"] = str(self._reveal_end(b))
     out["assess_deadline"] = str(self._assess_deadline(b))
     return out
@@ -409,12 +451,58 @@ class ProofBounty(gl.contract.Contract):
     bid = int(self.next_id)
     self.next_id = bid + 1
     k = str(bid)
-    b = {"poster": self._sender(), "title": title, "criteria": criteria,
+    poster = self._sender()
+    b = {"poster": poster, "title": title, "criteria": criteria,
          "reward": str(reward), "deadline": str(dl), "state": "OPEN",
-         "nsubs": "0", "winner": "", "win_sub": "", "created": str(now)}
+         "nsubs": "0", "winner": "", "win_sub": "", "created": str(now),
+         "funders": [poster]}
     self.bounties[k] = jd(b)
+    self.funds[k + ":" + poster] = str(reward)
     self.openw += reward
     return k
+  @gl.public.write.payable
+  def co_fund(self, bounty_id: bigint) -> str:
+    bk, b = self._load_b(bounty_id)
+    if b["state"] != "OPEN": raise _UE("BAD_STATE")
+    if self._now() >= int(b["deadline"]): raise _UE("FUNDING_CLOSED")
+    amt = int(gl.message.value)
+    if amt < int(self.bond): raise _UE("CO_FUND_TOO_SMALL")
+    funder = self._sender()
+    own = self._contrib(bk, funder)
+    if own == 0 and funder not in b["funders"]:
+      if len(b["funders"]) >= MAX_FUNDERS: raise _UE("FUNDER_CAP")
+      b["funders"].append(funder)
+    self.funds[bk + ":" + funder] = str(own + amt)
+    pool = int(b["reward"]) + amt
+    b["reward"] = str(pool)
+    self.bounties[bk] = jd(b)
+    self.openw += amt
+    return f"CO_FUNDED: bounty #{bk} pool is now {pool} wei; your contribution is {own + amt} wei."
+  @gl.public.write
+  def withdraw_contribution(self, bounty_id: bigint, amount: bigint) -> str:
+    self._novalue()
+    bk, b = self._load_b(bounty_id)
+    if b["state"] != "OPEN": raise _UE("BAD_STATE")
+    # Lock point: the first commit, or the deadline, whichever comes
+    # first. After it, no funder may shrink the advertised pool.
+    if int(b["nsubs"]) > 0 or self._now() >= int(b["deadline"]):
+      raise _UE("FUNDING_LOCKED")
+    try:
+      amt = int(amount)
+    except Exception:
+      raise _UE("BAD_AMOUNT")
+    if amt <= 0: raise _UE("BAD_AMOUNT")
+    funder = self._sender()
+    own = self._contrib(bk, funder)
+    if amt > own: raise _UE("INSUFFICIENT_CONTRIBUTION")
+    pool = int(b["reward"]) - amt
+    if pool < int(self.min_reward): raise _UE("POOL_BELOW_MIN")
+    self.funds[bk + ":" + funder] = str(own - amt)
+    b["reward"] = str(pool)
+    self.bounties[bk] = jd(b)
+    self.openw -= amt
+    self._credit(funder, amt)
+    return f"CONTRIBUTION_WITHDRAWN: {amt} wei credited back to you; bounty #{bk} pool is now {pool} wei."
   @gl.public.write.payable
   def commit(self, bounty_id: bigint, commit_hash: str) -> str:
     bk, b = self._load_b(bounty_id)
@@ -598,8 +686,8 @@ class ProofBounty(gl.contract.Contract):
     b["state"] = "EXPIRED"
     self.bounties[bk] = jd(b)
     self.openw -= reward
-    self._credit(b["poster"], reward)
-    return f"EXPIRED: bounty #{bk}; full reward credited back to the poster."
+    self._refund_all(bk, b)
+    return f"EXPIRED: bounty #{bk}; every funder credited back exactly their contribution."
   @gl.public.write
   def cancel(self, bounty_id: bigint) -> str:
     self._novalue()
@@ -611,8 +699,8 @@ class ProofBounty(gl.contract.Contract):
     b["state"] = "CANCELLED"
     self.bounties[bk] = jd(b)
     self.openw -= reward
-    self._credit(b["poster"], reward)
-    return f"CANCELLED: bounty #{bk}; full reward credited back to the poster."
+    self._refund_all(bk, b)
+    return f"CANCELLED: bounty #{bk}; every funder credited back exactly their contribution."
   @gl.public.write
   def withdraw(self) -> str:
     self._novalue()
@@ -627,7 +715,7 @@ class ProofBounty(gl.contract.Contract):
   @gl.public.view
   def get_bounty(self, bounty_id: bigint) -> str:
     bk, b = self._load_b(bounty_id)
-    return jd(self._bview(b))
+    return jd(self._bview(bk, b))
   @gl.public.view
   def list_bounties(self, state: str, offset: bigint, limit: bigint) -> str:
     try:
@@ -646,7 +734,7 @@ class ProofBounty(gl.contract.Contract):
         if off > 0:
           off -= 1
         else:
-          out.append(self._bview(b))
+          out.append(self._bview(str(i), b))
       i += 1
     return jd(out)
   @gl.public.view
@@ -662,6 +750,15 @@ class ProofBounty(gl.contract.Contract):
       out.append(self._sview(jl(self.subs[self._skey(bk, i)])))
     return jd(out)
   @gl.public.view
+  def get_contribution(self, bounty_id: bigint, addr: str) -> str:
+    bk, b = self._load_b(bounty_id)
+    return str(self._contrib(bk, str(addr).strip().lower()))
+  @gl.public.view
+  def list_funders(self, bounty_id: bigint) -> str:
+    bk, b = self._load_b(bounty_id)
+    return jd([{"funder": a, "amount": str(self._contrib(bk, a))}
+               for a in b["funders"]])
+  @gl.public.view
   def get_balance(self, addr: str) -> str:
     return str(self._bal(str(addr).strip().lower()))
   @gl.public.view
@@ -675,4 +772,7 @@ class ProofBounty(gl.contract.Contract):
                "open_locked_wei": str(int(self.openw)),
                "bonds_held_wei": str(int(self.bondw)),
                "credited_wei": str(int(self.credw)),
-               "body_max": str(BODY_MAX)})
+               "body_max": str(BODY_MAX),
+               "co_funding": "1",
+               "min_co_fund": str(int(self.bond)),
+               "max_funders": str(MAX_FUNDERS)})

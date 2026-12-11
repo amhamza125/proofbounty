@@ -41,7 +41,7 @@ for the assess-time SHADOWED marking, and pb17 asserts the STALE bond
 position exactly.
 """
 import sys, json, calendar
-sys.path.insert(0, "/home/hatch/workspace/week-nov23/builds/proofbounty")
+sys.path.insert(0, ".")
 import harness
 from harness import (fresh, call, expect_err, conserve, commit_hash, UserError,
                      P, H1, H2, H3, H4, OUT, BOND, MIN_REWARD)

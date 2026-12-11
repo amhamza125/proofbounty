@@ -129,7 +129,7 @@ sys.modules["genlayer"] = gl
 sys.modules["genlayer.storage"] = storage
 sys.modules["genlayer.types"] = gtypes
 
-SRC_PATH = os.environ.get("PB_SRC", "/home/hatch/workspace/week-nov23/builds/proofbounty/ProofBounty.py")
+SRC_PATH = os.environ.get("PB_SRC", "ProofBounty.py")
 SRC = open(SRC_PATH).read()
 ns = {}
 exec(compile(SRC, SRC_PATH, "exec"), ns)
@@ -160,7 +160,7 @@ def now_unix():
     s = CLOCK["iso"]
     return _cal.timegm((int(s[0:4]), int(s[5:7]), int(s[8:10]), int(s[11:13]), int(s[14:16]), int(s[17:19])))
 
-_MAPS = ("bounties", "subs", "hstate", "balances")
+_MAPS = ("bounties", "subs", "hstate", "balances", "funds")
 _SCALARS = ("next_id", "min_reward", "bond", "reveal_win", "assess_win",
             "min_lead", "max_commits", "openw", "bondw", "credw")
 

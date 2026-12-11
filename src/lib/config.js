@@ -3,7 +3,7 @@
 
 export const CONTRACT_ADDRESS =
   import.meta.env.VITE_CONTRACT_ADDRESS ||
-  "0x2ACF0a3dF28F4A74B516F5bb1B69bFc9Df81DC38";
+  "0xb885668FED0300ccA0E6b11f7fdbe8B505ba51Cd";
 
 export const CHAIN_ID = 61999;
 export const CHAIN_ID_HEX = "0xf22f"; // 61999
