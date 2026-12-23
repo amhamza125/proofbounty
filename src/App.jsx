@@ -24,12 +24,8 @@ import {
   readAllBounties,
   readBounty,
   readSubmissions,
-  readFunders,
-  readContribution,
   readBalance,
   postBounty,
-  coFund,
-  withdrawContribution,
   commitProof,
   revealProof,
   assessSubmission,
@@ -37,6 +33,12 @@ import {
   expireBounty,
   cancelBounty,
   withdrawFunds,
+  readFunders,
+  topUp,
+  commitTeamProof,
+  extendDeadline,
+  optOut,
+  refundTopups,
 } from "./lib/proofbounty.js";
 import {
   computeCommitHash,
@@ -92,8 +94,14 @@ function NoticeCard({ bounty, onOpen }) {
       </div>
       <h3>{bounty.title}</h3>
       <div className="reward">
-        {weiToGen(bounty.pool || bounty.reward)} <small>GEN pool{bounty.nfunders ? ` · ${bounty.nfunders} funder${bounty.nfunders === "1" ? "" : "s"}` : ""}</small>
+        {weiToGen(bounty.pot ?? bounty.reward)} <small>GEN pot</small>
       </div>
+      {bounty.topups && bounty.topups !== "0" && (
+        <div className="hint">
+          {weiToGen(bounty.reward)} GEN poster + {weiToGen(bounty.topups)} GEN co-funded
+          by {bounty.nfunders} funder{Number(bounty.nfunders) === 1 ? "" : "s"}
+        </div>
+      )}
       <dl>
         <dt>Poster</dt>
         <dd className="mono">{shortAddress(bounty.poster)}</dd>
@@ -319,6 +327,28 @@ function CommitReceipt({ record }) {
   );
 }
 
+// Team declaration: one teammate per line, "0xAddress 30" = 30% of the pot.
+// The lead (committer) keeps the remainder. Returns [[addr, bps], ...] with
+// the lead first, or null for a solo commit. Shares are hash-bound on-chain
+// at commit time and cannot change afterwards.
+function parseTeam(text, account) {
+  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  if (lines.length === 0) return null;
+  if (lines.length > 4) throw new Error("A team has at most 5 members including you.");
+  const members = [];
+  let used = 0;
+  for (const line of lines) {
+    const m = line.match(/^(0x[0-9a-fA-F]{40})\s+(\d+(?:\.\d{1,2})?)$/);
+    if (!m) throw new Error(`Team line not understood: "${line}" — use "0xAddress 30" for 30%.`);
+    const bps = Math.round(parseFloat(m[2]) * 100);
+    if (bps <= 0) throw new Error("Every team share must be above 0%.");
+    used += bps;
+    members.push([m[1].toLowerCase(), bps]);
+  }
+  if (used >= 10000) throw new Error("Teammate shares must leave a share for you as lead (under 100% total).");
+  return [[account.toLowerCase(), 10000 - used], ...members];
+}
+
 function HunterPanel({ bounty, account, submissions, config, onChanged }) {
   const [url, setUrl] = useState("");
   const [nonce, setNonce] = useState(() => makeNonce());
@@ -332,6 +362,7 @@ function HunterPanel({ bounty, account, submissions, config, onChanged }) {
   const [recNonce, setRecNonce] = useState("");
   const [recCheck, setRecCheck] = useState(null);
   const [recVerified, setRecVerified] = useState(false);
+  const [teamText, setTeamText] = useState("");
 
   const isPoster = account && bounty.poster.toLowerCase() === account.toLowerCase();
   const mySub = useMemo(
@@ -392,9 +423,15 @@ function HunterPanel({ bounty, account, submissions, config, onChanged }) {
       // page closes, and without url + nonce it could never be revealed.
       saveCommit(account, record);
       setBusy("commit");
-      const { hash, receipt } = await commitProof(account, bounty.id, commitHash, BigInt(config.commit_bond), {
-        onHash: (h) => setNote({ kind: "pending", text: "Commit sent — waiting for consensus…", hash: h }),
-      });
+      const team = parseTeam(teamText, account);
+      const send = team
+        ? commitTeamProof(account, bounty.id, commitHash, team, BigInt(config.commit_bond), {
+            onHash: (h) => setNote({ kind: "pending", text: "Team commit sent — waiting for consensus…", hash: h }),
+          })
+        : commitProof(account, bounty.id, commitHash, BigInt(config.commit_bond), {
+            onHash: (h) => setNote({ kind: "pending", text: "Commit sent — waiting for consensus…", hash: h }),
+          });
+      const { hash, receipt } = await send;
       setLastCommit(record);
       setNote(writeNote("Commit is on-chain and your URL is still secret. Come back and reveal it after the commit deadline.", receipt, hash));
       onChanged();
@@ -669,6 +706,16 @@ function HunterPanel({ bounty, account, submissions, config, onChanged }) {
           commit can never be revealed.
         </div>
       </div>
+      <div className="field">
+        <label htmlFor="pb-team">Team split (optional)</label>
+        <textarea id="pb-team" value={teamText} onChange={(e) => setTeamText(e.target.value)}
+          rows={3} placeholder={"One teammate per line: 0xAddress 30  (= 30% of the pot)\nLeave empty to hunt solo. You keep the remainder."} />
+        <div className="hint">
+          Up to 5 members including you. Shares are locked on-chain at commit
+          and split the whole pot (poster reward + co-funding). The poster and
+          anyone who co-funded this bounty cannot be on the team.
+        </div>
+      </div>
       {hashPreview && (
         <div className="field">
           <label>Commit hash (computed in your browser)</label>
@@ -807,6 +854,12 @@ function SubmissionRow({ bounty, sub, subs, account, now, onChanged }) {
             : `Assessment is waiting on an earlier commit (#${gate.blockerSid}) that has not revealed yet — mark it lapsed to unblock assessment.`}
         </div>
       )}
+      {Array.isArray(sub.team) && sub.team.length > 1 && (
+        <div className="reason">
+          Team split (locked at commit):{" "}
+          {sub.team.map(([a, bps]) => `${shortAddress(a)} ${(bps / 100).toFixed(bps % 100 ? 2 : 0)}%`).join(" · ")}
+        </div>
+      )}
       {sub.reason_text && <div className="reason">{sub.reason_text}</div>}
       {(canAssess || canMarkLapsed) && (
         <div className="row-actions">
@@ -832,108 +885,12 @@ function SubmissionRow({ bounty, sub, subs, account, now, onChanged }) {
   );
 }
 
-function CoFundPanel({ bounty, account, config, onChanged }) {
-  const [funders, setFunders] = useState([]);
-  const [own, setOwn] = useState(0n);
-  const [amountGen, setAmountGen] = useState("");
-  const [withdrawGen, setWithdrawGen] = useState("");
-  const [busy, setBusy] = useState("");
-  const [note, setNote] = useState(null);
-  const now = nowSeconds();
-  const load = useCallback(async () => {
-    try {
-      setFunders(await readFunders(bounty.id));
-      setOwn(account ? await readContribution(bounty.id, account) : 0n);
-    } catch { /* board refresh will retry */ }
-  }, [bounty.id, account]);
-  useEffect(() => { load(); }, [load, bounty.pool]);
-  const minCoFund = config?.min_co_fund ? BigInt(config.min_co_fund) : 0n;
-  const canCoFund = account && bounty.state === "OPEN" && now < Number(bounty.deadline);
-  const canWithdraw = canCoFund && bounty.nsubs === "0" && own > 0n;
-  const run = async (kind, fn, okText) => {
-    setNote(null); setBusy(kind);
-    try {
-      const { hash, receipt } = await fn({
-        onHash: (h) => setNote({ kind: "pending", text: "Sent — waiting for consensus…", hash: h }),
-      });
-      setNote(writeNote(okText, receipt, hash));
-      setAmountGen(""); setWithdrawGen("");
-      await load(); onChanged();
-    } catch (e) {
-      setNote({ kind: "err", text: friendlyError(e) });
-    } finally { setBusy(""); }
-  };
-  const doCoFund = () => {
-    let wei;
-    try { wei = genToWei(amountGen); } catch (e) { setNote({ kind: "err", text: friendlyError(e) }); return; }
-    if (wei < minCoFund) { setNote({ kind: "err", text: `Co-funding must be at least ${weiToGen(minCoFund)} GEN.` }); return; }
-    run("cofund", (opts) => coFund(account, bounty.id, wei, opts),
-      "Co-funded — the pool grew and your contribution is recorded on-chain.");
-  };
-  const doWithdraw = () => {
-    let wei;
-    try { wei = genToWei(withdrawGen); } catch (e) { setNote({ kind: "err", text: friendlyError(e) }); return; }
-    if (wei <= 0n || wei > own) { setNote({ kind: "err", text: `You can withdraw up to your own contribution (${weiToGen(own)} GEN).` }); return; }
-    run("withdraw", (opts) => withdrawContribution(account, bounty.id, wei, opts),
-      "Contribution withdrawn — credited to your board balance.");
-  };
-  return (
-    <div>
-      <h4 style={{ fontFamily: "var(--serif)", margin: "22px 0 4px", fontSize: 18 }}>
-        Co-funding — {weiToGen(bounty.pool || bounty.reward)} GEN pool
-      </h4>
-      <p style={{ color: "var(--ink-soft)", fontSize: 14, margin: "4px 0" }}>
-        Anyone can top up this bounty before the deadline; the winner of a
-        jury-valid proof takes the whole pool. If it expires with no valid
-        proof, every funder is refunded exactly their contribution.
-        Contribution withdrawal closes at the first hunter commit (or the
-        deadline) — after that the advertised pool can only grow.
-      </p>
-      {funders.length > 0 && (
-        <dl className="kv">
-          {funders.map((f) => (
-            <span key={f.funder} style={{ display: "contents" }}>
-              <dt className="mono">{shortAddress(f.funder)}{account && f.funder.toLowerCase() === account.toLowerCase() ? " (you)" : ""}</dt>
-              <dd>{weiToGen(f.amount)} GEN</dd>
-            </span>
-          ))}
-        </dl>
-      )}
-      {canCoFund && (
-        <div className="row-actions" style={{ alignItems: "center", gap: 8 }}>
-          <input inputMode="decimal" value={amountGen} onChange={(e) => setAmountGen(e.target.value)}
-            placeholder={`GEN to add (min ${weiToGen(minCoFund)})`} aria-label="Co-fund amount in GEN" />
-          <button className="btn small" disabled={!!busy} onClick={doCoFund}>
-            {busy === "cofund" ? "Co-funding…" : "Co-fund this bounty"}
-          </button>
-        </div>
-      )}
-      {canWithdraw && (
-        <div className="row-actions" style={{ alignItems: "center", gap: 8 }}>
-          <input inputMode="decimal" value={withdrawGen} onChange={(e) => setWithdrawGen(e.target.value)}
-            placeholder={`GEN to withdraw (yours: ${weiToGen(own)})`} aria-label="Withdraw contribution amount in GEN" />
-          <button className="btn small" disabled={!!busy} onClick={doWithdraw}>
-            {busy === "withdraw" ? "Withdrawing…" : "Withdraw my contribution"}
-          </button>
-        </div>
-      )}
-      {account && own > 0n && bounty.state === "OPEN" && !canWithdraw && (
-        <p style={{ fontSize: 13, color: "var(--ink-soft)" }}>
-          Your {weiToGen(own)} GEN contribution is locked
-          {bounty.nsubs !== "0" ? " — a hunter has committed against this pool." : " — the deadline has passed."}
-        </p>
-      )}
-      {!account && bounty.state === "OPEN" && (
-        <p style={{ fontSize: 13, color: "var(--ink-soft)" }}>Connect a wallet to co-fund this bounty.</p>
-      )}
-      <TxNote note={note} />
-    </div>
-  );
-}
-
 function DetailSheet({ bountyId, account, config, onClose, onChanged }) {
   const [bounty, setBounty] = useState(null);
   const [subs, setSubs] = useState([]);
+  const [funders, setFunders] = useState([]);
+  const [topupGen, setTopupGen] = useState("");
+  const [extendDays, setExtendDays] = useState("1");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState("");
   const [note, setNote] = useState(null);
@@ -941,9 +898,10 @@ function DetailSheet({ bountyId, account, config, onClose, onChanged }) {
 
   const load = useCallback(async () => {
     try {
-      const [b, s] = await Promise.all([readBounty(bountyId), readSubmissions(bountyId)]);
+      const [b, s, f] = await Promise.all([readBounty(bountyId), readSubmissions(bountyId), readFunders(bountyId).catch(() => [])]);
       setBounty({ ...b, id: String(bountyId) });
       setSubs(s);
+      setFunders(f);
       setErr("");
     } catch (e) {
       setErr(friendlyError(e));
@@ -993,7 +951,7 @@ function DetailSheet({ bountyId, account, config, onClose, onChanged }) {
         <h2>{bounty.title}</h2>
         <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
           <span className="reward" style={{ fontFamily: "var(--serif)", fontSize: 26, color: "var(--amber-deep)" }}>
-            {weiToGen(bounty.pool || bounty.reward)} GEN pool{bounty.nfunders ? ` · ${bounty.nfunders} funder${bounty.nfunders === "1" ? "" : "s"}` : ""}
+            {weiToGen(bounty.pot ?? bounty.reward)} GEN pot
           </span>
           <Stamp state={bounty.state} />
         </div>
@@ -1008,6 +966,12 @@ function DetailSheet({ bountyId, account, config, onClose, onChanged }) {
           <dt>Commit deadline</dt><dd>{formatTs(bounty.deadline)} ({formatRelative(bounty.deadline)})</dd>
           <dt>Reveal by</dt><dd>{formatTs(bounty.reveal_end)} ({formatRelative(bounty.reveal_end)})</dd>
           <dt>Assess by</dt><dd>{formatTs(bounty.assess_deadline)} ({formatRelative(bounty.assess_deadline)})</dd>
+          <dt>Poster reward</dt><dd>{weiToGen(bounty.reward)} GEN</dd>
+          <dt>Co-funded</dt><dd>{weiToGen(bounty.topups ?? "0")} GEN from {bounty.nfunders ?? "0"} funder(s)</dd>
+          <dt>Extensions</dt><dd>{bounty.extensions ?? "0"} of 2{Array.isArray(bounty.ext_history) && bounty.ext_history.length > 0 ? " · " + bounty.ext_history.map(([o, n]) => `${formatTs(o)} → ${formatTs(n)}`).join("; ") : ""}</dd>
+          {Number(bounty.grace_until ?? 0) > now && (
+            <><dt>Opt-out grace</dt><dd>until {formatTs(bounty.grace_until)} — commits and top-ups are paused; funders may withdraw</dd></>
+          )}
           <dt>Submissions</dt><dd>{bounty.nsubs}</dd>
           {bounty.state === "PAID" && (
             <>
@@ -1023,14 +987,14 @@ function DetailSheet({ bountyId, account, config, onClose, onChanged }) {
           <div className="row-actions">
             {canCancel && (
               <button className="btn danger small" disabled={!!busy}
-                onClick={() => runBountyAction("cancel", cancelBounty, "Bounty cancelled — every funder was credited back exactly their contribution.")}>
+                onClick={() => runBountyAction("cancel", cancelBounty, "Bounty cancelled — the full reward is back in your board balance.")}>
                 {busy === "cancel" ? "Cancelling…" : "Cancel bounty & refund"}
               </button>
             )}
             {canExpire && (
               <button className="btn small" disabled={!!busy}
-                onClick={() => runBountyAction("expire", expireBounty, "Bounty expired — every funder was credited back exactly their contribution.")}>
-                {busy === "expire" ? "Expiring…" : "Expire bounty & refund funders"}
+                onClick={() => runBountyAction("expire", expireBounty, "Bounty expired — the full reward is back in the poster's board balance.")}>
+                {busy === "expire" ? "Expiring…" : "Expire bounty & refund poster"}
               </button>
             )}
           </div>
@@ -1044,7 +1008,48 @@ function DetailSheet({ bountyId, account, config, onClose, onChanged }) {
         )}
         <TxNote note={note} />
 
-        <CoFundPanel key={`cf-${bounty.id}`} bounty={bounty} account={account} config={config} onChanged={changed} />
+        <div className="panel">
+          <h4>Co-funding &amp; deadline</h4>
+          {funders.length === 0 && <p>No co-funders yet. Anyone can top up the pot while the bounty is open; top-ups are locked until the bounty pays out, expires, or an extension opt-out window opens.</p>}
+          {funders.map((f) => (
+            <div key={f.addr} className="reason mono">
+              {shortAddress(f.addr)} — {weiToGen(f.amount)} GEN{f.opted ? " (opted out)" : ""}{f.refunded && f.amount === "0" ? " (refunded)" : ""}
+            </div>
+          ))}
+          {account && bounty.state === "OPEN" && now < Number(bounty.deadline) && Number(bounty.grace_until ?? 0) <= now && (
+            <div className="row-actions">
+              <input value={topupGen} onChange={(e) => setTopupGen(e.target.value)} placeholder="GEN to add" style={{ maxWidth: 140 }} />
+              <button className="btn small" disabled={!!busy || !topupGen}
+                onClick={() => runBountyAction("topup", (a, id, o) => topUp(a, id, genToWei(topupGen), o), "Top-up is on-chain — the pot grew.")}>
+                {busy === "topup" ? "Topping up…" : "Top up pot"}
+              </button>
+            </div>
+          )}
+          {account && Number(bounty.grace_until ?? 0) > now && funders.some((f) => f.addr.toLowerCase() === account.toLowerCase() && f.amount !== "0") && !isPoster && (
+            <div className="row-actions">
+              <button className="btn danger small" disabled={!!busy}
+                onClick={() => runBountyAction("optout", optOut, "Opted out — your top-up is back in your board balance.")}>
+                {busy === "optout" ? "Withdrawing…" : "Opt out & withdraw my top-up"}
+              </button>
+            </div>
+          )}
+          {account && isPoster && bounty.state === "OPEN" && bounty.nsubs === "0" && now < Number(bounty.deadline) && Number(bounty.extensions ?? 0) < 2 && (
+            <div className="row-actions">
+              <input value={extendDays} onChange={(e) => setExtendDays(e.target.value)} style={{ maxWidth: 80 }} />
+              <button className="btn ghost small" disabled={!!busy || !extendDays}
+                onClick={() => runBountyAction("extend", (a, id, o) => extendDeadline(a, id, Number(bounty.deadline) + Math.round(parseFloat(extendDays) * 86400), o), "Deadline extended — funders have an opt-out grace window.")}>
+                {busy === "extend" ? "Extending…" : "Extend deadline (days)"}
+              </button>
+              {bounty.topups && bounty.topups !== "0" && (
+                <button className="btn ghost small" disabled={!!busy}
+                  onClick={() => runBountyAction("refundtopups", refundTopups, "All top-ups refunded to their funders.")}>
+                  {busy === "refundtopups" ? "Refunding…" : "Refund all top-ups"}
+                </button>
+              )}
+            </div>
+          )}
+          <p className="hint">Extension is poster-only, at most twice, each no longer than the original duration, and only before any hunter commits. Every extension opens a funder opt-out grace window.</p>
+        </div>
 
         <HunterPanel key={bounty.id} bounty={bounty} account={account} submissions={subs} config={config} onChanged={changed} />
 
